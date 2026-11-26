@@ -21,8 +21,16 @@
  * v1.1.0: mandatory ArduinoOTA (hostname WaterFountain, port 3232,
  * password = Wi-Fi) - every update is wireless.
  * v1.1.0-v1.4.1 also drove a WS2812B light strip (via an Arduino Nano).
- * v1.5.0 (owner 2026-11-05): lights dropped for good - ALL LED / Nano
- * code and the LIGHTS_* commands removed. Sensors + MQTT + OTA only.
+ * v1.5.0 (owner 2026-11-05): lights dropped - ALL LED / Nano code and the
+ * LIGHTS_* commands removed. Sensors + MQTT + OTA only.
+ * v1.6.0 (owner 2026-11-26): lights are back, simpler. WS2811 IP68 bulb
+ * string, data straight from the S3 on GPIO39. One bulb per pot:
+ * bulb #10 = Pot1, #20 = Pot2, #30 = Pot3 (counted from the first bulb).
+ * Bulb ON while its pot is filled, OFF while empty. Everything else dark.
+ *   LIGHTS_TEST -> whole string flashes red/green/blue/white for 30 s
+ *   LIGHTS_AUTO -> stop the test early, back to pot bulbs
+ * The same flash runs once at power-up (before Wi-Fi) as a wiring check.
+ * No new MQTT topics - both commands ride the existing /command topic.
  * ============================================
  */
 
@@ -31,10 +39,11 @@
 #include <PubSubClient.h>
 #include <stdarg.h>
 #include <ArduinoOTA.h>
+#include <FastLED.h>
 // Forward decl so Arduino auto-prototypes compile
 struct Pot;
 
-#define VERSION    "1.5.0"
+#define VERSION    "1.6.0"
 #define GAME_NAME  "MermaidsTale"
 #define PROP_NAME  "WaterFountain"
 
@@ -62,6 +71,26 @@ const int PIN_POT3 = 6;
 const unsigned long DEBOUNCE_MS             = 50;
 const unsigned long HEARTBEAT_INTERVAL      = 300000;   // 5 min
 const unsigned long MQTT_RECONNECT_INTERVAL = 5000;
+
+// ── Lights (WS2811 IP68 bulb string) ───────────────────────────────────────
+#define LED_DATA_PIN   39            // free, non-strapping pin (same one the old strip used)
+#define LED_COUNT      50            // string length; extra is harmless, must be >= 30
+#define LED_ORDER      RGB           // WS2811 bulbs are usually RGB. If LIGHTS_TEST shows
+                                     // green first instead of red, change this to GRB.
+#define LED_BRIGHTNESS 255
+// Bulb for each pot, counted from 1 at the controller end of the string.
+const int POT_BULB[3] = { 10, 20, 30 };
+const CRGB POT_ON_COLOR = CRGB(255, 90, 0);    // orange (owner's earlier pick for "filled")
+
+const unsigned long LIGHTS_TEST_STEP_MS  = 400;     // each flash colour
+const unsigned long LIGHTS_TEST_TOTAL_MS = 30000;   // LIGHTS_TEST run time
+const unsigned long LIGHTS_REFRESH_MS    = 1000;    // repaint so a glitched bulb self-heals
+
+CRGB leds[LED_COUNT];
+bool lightsTesting = false;
+unsigned long lightsTestStart = 0;
+int lightsTestStep = -1;
+unsigned long lastLightsRefresh = 0;
 
 WiFiClient wifiClient;
 PubSubClient mqttClient(wifiClient);
@@ -97,6 +126,55 @@ void mqttLogf(const char* format, ...) {
   if (mqttClient.connected()) {
     mqttClient.publish(MQTT_TOPIC_LOG, buffer);
   }
+}
+
+// ── Lights ─────────────────────────────────────────────────────────────────
+// Normal mode: only the three pot bulbs, each lit while its pot is filled.
+void showPotLights() {
+  fill_solid(leds, LED_COUNT, CRGB::Black);
+  for (int i = 0; i < 3; i++) {
+    int idx = POT_BULB[i] - 1;                 // bulb #10 -> index 9
+    if (idx >= 0 && idx < LED_COUNT && pots[i].filled) leds[idx] = POT_ON_COLOR;
+  }
+  FastLED.show();
+  lastLightsRefresh = millis();
+}
+
+void paintTestStep(int step) {
+  static const CRGB colors[4] = { CRGB::Red, CRGB::Green, CRGB::Blue, CRGB::White };
+  fill_solid(leds, LED_COUNT, colors[step % 4]);
+  FastLED.show();
+}
+
+void startLightsTest() {
+  lightsTesting = true;
+  lightsTestStart = millis();
+  lightsTestStep = -1;
+}
+
+void stopLightsTest() {
+  lightsTesting = false;
+  showPotLights();
+}
+
+// Called every loop: runs the flash test, or keeps the pot bulbs fresh.
+void updateLights() {
+  unsigned long now = millis();
+  if (lightsTesting) {
+    unsigned long elapsed = now - lightsTestStart;
+    if (elapsed >= LIGHTS_TEST_TOTAL_MS) {
+      stopLightsTest();
+      mqttLogf("[LIGHTS] test done -> back to pot bulbs");
+      return;
+    }
+    int step = (int)(elapsed / LIGHTS_TEST_STEP_MS);
+    if (step != lightsTestStep) {
+      lightsTestStep = step;
+      paintTestStep(step);
+    }
+    return;
+  }
+  if (now - lastLightsRefresh >= LIGHTS_REFRESH_MS) showPotLights();
 }
 
 // ── Per-pot publish ────────────────────────────────────────────────────────
@@ -140,6 +218,7 @@ void puzzleReset() {
   }
   allPotsFilledLast = pots[0].filled && pots[1].filled && pots[2].filled;
   publishPotsFilled(allPotsFilledLast);
+  if (!lightsTesting) showPotLights();
 }
 
 // ── MQTT callback (CRITICAL: copy topic FIRST per WatchTower spec) ─────────
@@ -207,6 +286,22 @@ void mqttCallback(char* topic, byte* payload, unsigned int length) {
     return;
   }
 
+  // LIGHTS_TEST: whole string flashes red/green/blue/white for 30 s
+  if (strcmp(msg, "LIGHTS_TEST") == 0) {
+    startLightsTest();
+    mqttClient.publish(MQTT_TOPIC_COMMAND, "OK");
+    mqttLogf("[LIGHTS] test started (30 s, all %d bulbs, GPIO%d)", LED_COUNT, LED_DATA_PIN);
+    return;
+  }
+
+  // LIGHTS_AUTO: stop the test, back to pot bulbs
+  if (strcmp(msg, "LIGHTS_AUTO") == 0) {
+    stopLightsTest();
+    mqttClient.publish(MQTT_TOPIC_COMMAND, "OK");
+    mqttLogf("[LIGHTS] back to pot bulbs");
+    return;
+  }
+
   Serial.printf("[MQTT] Unknown command: %s\n", msg);
 }
 
@@ -267,6 +362,7 @@ void readPots() {
     if ((now - p.lastChangeMs) >= DEBOUNCE_MS && rawFilled != p.filled) {
       p.filled = rawFilled;
       publishPot(p);
+      if (!lightsTesting) showPotLights();   // bulb follows its pot right away
     }
   }
 
@@ -307,6 +403,16 @@ void setup() {
     pots[i].lastChangeMs = millis();
   }
 
+  // Lights: power-up wiring check (2 passes of red/green/blue/white), then dark
+  FastLED.addLeds<WS2811, LED_DATA_PIN, LED_ORDER>(leds, LED_COUNT);
+  FastLED.setBrightness(LED_BRIGHTNESS);
+  for (int step = 0; step < 8; step++) {
+    paintTestStep(step);
+    delay(LIGHTS_TEST_STEP_MS);
+  }
+  fill_solid(leds, LED_COUNT, CRGB::Black);
+  FastLED.show();
+
   setup_wifi();
 
   // Mandatory OTA (fleet protocol): hostname = device, password = Wi-Fi
@@ -331,6 +437,7 @@ void loop() {
   mqttClient.loop();
 
   readPots();
+  updateLights();
   send_heartbeat();
   delay(10);
 }
