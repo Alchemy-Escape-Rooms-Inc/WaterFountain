@@ -139,7 +139,7 @@ inline constexpr int PIN_POT2 = 5;                                  // @PIN:POT2
 inline constexpr int PIN_POT3 = 6;                                  // @PIN:POT3   | Pot 3 fill switch — closes to GND when EMPTY (HIGH = filled)
 
 // ── Lights (WS2811 IP68 bulb string, v1.6.0) ────────────────────────────────
-inline constexpr int PIN_LED_DATA = 39;                             // @PIN:LED_DATA | WS2811 bulb string data. Bulb #10 = Pot1, #20 = Pot2, #30 = Pot3 (on while filled)
+inline constexpr int PIN_LED_DATA = 12;                             // @PIN:LED_DATA | WS2811 bulb string data. Bulb #10 = Pot1, #20 = Pot2, #30 = Pot3 (on while filled)
 
 // @END:PINS
 
@@ -297,7 +297,7 @@ inline constexpr unsigned long MQTT_RECONNECT_INTERVAL = 5000;      // @TIMING:M
 //   water lifts the float and opens the contact, letting the pullup float
 //   HIGH: digitalRead == HIGH means "filled", LOW means "empty".
 //
-//   ESP32-S3 GPIO 39 ─────────── WS2811 bulb string DATA (string has its own
+//   ESP32-S3 GPIO 12 ─────────── WS2811 bulb string DATA (string has its own
 //                                power supply; string GND tied to ESP32 GND)
 //
 //   ESP32-S3 USB ────────────── Power + programming + serial log

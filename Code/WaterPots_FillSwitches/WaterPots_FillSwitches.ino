@@ -24,7 +24,7 @@
  * v1.5.0 (owner 2026-11-05): lights dropped - ALL LED / Nano code and the
  * LIGHTS_* commands removed. Sensors + MQTT + OTA only.
  * v1.6.0 (owner 2026-11-26): lights are back, simpler. WS2811 IP68 bulb
- * string, data straight from the S3 on GPIO39. One bulb per pot:
+ * string, data straight from the S3 on GPIO12. One bulb per pot:
  * bulb #10 = Pot1, #20 = Pot2, #30 = Pot3 (counted from the first bulb).
  * Bulb ON while its pot is filled, OFF while empty. Everything else dark.
  *   LIGHTS_TEST -> whole string flashes red/green/blue/white for 30 s
@@ -73,7 +73,7 @@ const unsigned long HEARTBEAT_INTERVAL      = 300000;   // 5 min
 const unsigned long MQTT_RECONNECT_INTERVAL = 5000;
 
 // ── Lights (WS2811 IP68 bulb string) ───────────────────────────────────────
-#define LED_DATA_PIN   39            // free, non-strapping pin (same one the old strip used)
+#define LED_DATA_PIN   12            // LED signal line (owner 11-26)
 #define LED_COUNT      50            // string length; extra is harmless, must be >= 30
 #define LED_ORDER      RGB           // WS2811 bulbs are usually RGB. If LIGHTS_TEST shows
                                      // green first instead of red, change this to GRB.
