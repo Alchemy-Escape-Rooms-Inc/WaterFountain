@@ -47,3 +47,31 @@ Deploy (2026-04-30):
 - Owner: fountain lights dark. Wire: Pot1/2 empty, Pot3 filled, no LIGHTS_OFF ever sent, no game running.
 - Sent LIGHTS_TEST via MQTT 19:14:04 -> board replied OK (S3 alive + sending frames every 500 ms).
 - Conclusion: fault is downstream of S3 (Nano power, GPIO39->Nano D2 wire, Nano D6->strip, strip 5V). Awaiting owner eyes on strip.
+
+=== 2026-11-27 v1.7.0 (Claude, post-mortem of the 11-26 paid game) - COMPILED, NOT FLASHED ===
+What the wire showed (watchtower-v2/logs/mqtt_2026-11-26_195606.txt + mqtt_2026-11-19_214635.txt):
+- Since ~17:20 on 11-26 the board only has power while the fountain is switched on: every "WaterFountain v1.6.0
+  online" line comes 6.7-7.7 s after "Jungle/set/relay1 | Off" (= fountain ON) - 12 boots out of 12 from 18:32 on - and the board
+  is silent again after "relay1 | On". (Before that it ran for days: UP126001s on 11-19.)
+- In the game the fountain came on at 21:03:05, the board said online at 21:03:13 (Pot1 empty, Pot2 empty, Pot3
+  filled) and then NOTHING for the 25 minutes the fountain was on (no 5-minute heartbeat at 21:08, no pot change,
+  relay stayed Off until 21:28:18). So no pot could report water: the board was off the bus.
+- Why it went quiet is NOT CONFIRMED (nobody saw the serial port). It did not reboot (a reboot would have said
+  "online" again). Software cause that fits: loop() called WiFi.reconnect() every 500 ms while the link was down,
+  which restarts the join before it can finish - one dropped link next to the running pump and the board never
+  gets back. Fixed in v1.7.0. A power/EMI problem from the pump on the shared supply would look the same.
+- Pot 3 "filled" at every boot = its input is HIGH = switch open. An unplugged or broken switch wire reads exactly
+  the same as a full pot. Pots 1 and 2 read LOW (switch closed = empty). Needs eyes on pot 3's float switch + wire.
+v1.7.0 changes: Wi-Fi retry every 10 s (not 2x a second), Wi-Fi driver restart after 60 s, reboot after 3 min with
+no broker, 30 s loop watchdog, RESET ignored within 8 s of connect (retained replay), pots read honestly at boot
+and a pot that is already "filled" at boot / PUZZLE_RESET is named on /log and in STATUS (AtReset=EEF, Raw=pin
+levels, Boot=reason for the last restart, Reconnects=n), Wi-Fi modem sleep off, power-up colour flash skipped on a
+self-reboot. Pot topics and payloads are UNCHANGED ("Waterpot N= filled" / "empty").
+Build: arduino-cli compile --fqbn esp32:esp32:esp32s3 -> 1034049 bytes (78%). Bins: Code/WaterPots_FillSwitches/build_s3_v170
+Rollback: Code/WaterPots_FillSwitches/build_s3_v160_rollback/WaterPots_FillSwitches.ino.bin (git 9a2a75e)
+Flash (fountain must be ON so the board has power; broker must be up):
+  espota.exe -i 10.1.10.244 -p 3232 -a <wifi pw> -f Code\WaterPots_FillSwitches\build_s3_v170\WaterPots_FillSwitches.ino.bin
+Check: WaterFountain/log "WaterFountain v1.7.0 online ... last restart: ... pots at start EEF"; send STATUS on
+  WaterFountain/command -> "STATUS:WAITING:...:v1.7.0:...:AtReset=...:Raw=...". Leave the fountain on 10 minutes and
+  confirm the 5-minute HEARTBEAT lines keep coming with the pump running.
+Still open (physical): give the board its own always-on 5 V (not the pump relay); look at pot 3's switch.

@@ -31,6 +31,22 @@
  *   LIGHTS_AUTO -> stop the test early, back to pot bulbs
  * The same flash runs once at power-up (before Wi-Fi) as a wiring check.
  * No new MQTT topics - both commands ride the existing /command topic.
+ * v1.7.0 (2026-11-27, after the 11-26 game where the board went silent 5 s
+ * after the fountain was switched on and stayed silent for 25 minutes):
+ *   - Wi-Fi recovery no longer calls WiFi.reconnect() twice a second (that
+ *     restarts the join before it can finish, so one dropped link could keep
+ *     the board off the network until a power cycle). Now: one attempt every
+ *     10 s, a full Wi-Fi restart after 60 s, and a reboot as the last resort
+ *     after 3 minutes with no broker. The pots are read fresh at boot, so a
+ *     reboot loses nothing.
+ *   - Loop watchdog (30 s): a frozen loop reboots the board.
+ *   - A RESET that arrives within 8 s of connecting is ignored (it is a
+ *     retained replay and would reboot-loop the board).
+ *   - A pot that already reads "filled" at boot / PUZZLE_RESET is called out
+ *     on /log and in STATUS (AtReset=...): empty the pot, or its float switch
+ *     or wire is open. An unplugged switch reads the same as "filled".
+ *   - STATUS and the boot line carry why the board last restarted.
+ *   - The power-up colour flash is skipped on a self-reboot.
  * ============================================
  */
 
@@ -40,10 +56,12 @@
 #include <stdarg.h>
 #include <ArduinoOTA.h>
 #include <FastLED.h>
+#include <esp_task_wdt.h>
+#include <esp_system.h>
 // Forward decl so Arduino auto-prototypes compile
 struct Pot;
 
-#define VERSION    "1.6.0"
+#define VERSION    "1.7.0"
 #define GAME_NAME  "MermaidsTale"
 #define PROP_NAME  "WaterFountain"
 
@@ -71,6 +89,11 @@ const int PIN_POT3 = 6;
 const unsigned long DEBOUNCE_MS             = 50;
 const unsigned long HEARTBEAT_INTERVAL      = 300000;   // 5 min
 const unsigned long MQTT_RECONNECT_INTERVAL = 5000;
+const unsigned long WIFI_RETRY_MS           = 10000;    // one join attempt per 10 s
+const unsigned long WIFI_HARD_RESTART_MS    = 60000;    // then restart the Wi-Fi driver
+const unsigned long NO_BROKER_REBOOT_MS     = 180000;   // last resort: reboot after 3 min offline
+const unsigned long COMMAND_GRACE_MS        = 8000;     // ignore RESET right after connect (retained replay)
+const int           LOOP_WDT_S              = 30;
 
 // ── Lights (WS2811 IP68 bulb string) ───────────────────────────────────────
 #define LED_DATA_PIN   12            // LED signal line (owner 11-26)
@@ -114,6 +137,27 @@ bool allPotsFilledLast = false;
 
 unsigned long lastHeartbeat = 0;
 unsigned long lastMqttReconnect = 0;
+unsigned long lastBrokerOkMs = 0;     // last time the broker link was up
+unsigned long mqttConnectedAtMs = 0;  // start of the retained-replay grace window
+unsigned long wifiLostSinceMs = 0;    // 0 = Wi-Fi is up
+unsigned long lastWifiAttemptMs = 0;
+bool wifiHardRestarted = false;
+unsigned int mqttReconnects = 0;
+char potsAtReset[4] = "???";          // E/F per pot as read at boot or PUZZLE_RESET
+
+const char* resetReasonText() {
+  switch (esp_reset_reason()) {
+    case ESP_RST_POWERON:  return "power-on";
+    case ESP_RST_SW:       return "self-reboot";
+    case ESP_RST_PANIC:    return "crash";
+    case ESP_RST_INT_WDT:
+    case ESP_RST_TASK_WDT:
+    case ESP_RST_WDT:      return "watchdog";
+    case ESP_RST_BROWNOUT: return "BROWNOUT(power sag)";
+    case ESP_RST_EXT:      return "reset-pin";
+    default:               return "other";
+  }
+}
 
 // ── Logging helper (publishes to /log + Serial) ────────────────────────────
 void mqttLogf(const char* format, ...) {
@@ -219,6 +263,25 @@ void puzzleReset() {
   allPotsFilledLast = pots[0].filled && pots[1].filled && pots[2].filled;
   publishPotsFilled(allPotsFilledLast);
   if (!lightsTesting) showPotLights();
+  notePotsAtReset("PUZZLE_RESET");
+}
+
+// Remember (and warn about) pots that already read "filled" at the start.
+// HIGH = filled, and an unplugged / broken switch wire is also HIGH, so a pot
+// that is "filled" before anyone has poured water needs a human look.
+void notePotsAtReset(const char* when) {
+  bool any = false;
+  for (int i = 0; i < 3; i++) {
+    potsAtReset[i] = pots[i].filled ? 'F' : 'E';
+    if (pots[i].filled) any = true;
+  }
+  potsAtReset[3] = '\0';
+  if (any) {
+    mqttLogf("[WARN] at %s pots read %s (E=empty F=filled): a pot that is F now is either not emptied, or its float switch / wire is open",
+             when, potsAtReset);
+  } else {
+    mqttLogf("[OK] at %s all three pots read empty", when);
+  }
 }
 
 // ── MQTT callback (CRITICAL: copy topic FIRST per WatchTower spec) ─────────
@@ -256,14 +319,17 @@ void mqttCallback(char* topic, byte* payload, unsigned int length) {
 
   // STATUS → current state report (state, uptime, RSSI, version + pot detail)
   if (strcmp(msg, "STATUS") == 0) {
-    char buf[192];
+    char buf[288];
     const char* state = allPotsFilledLast ? "ALL_FILLED" : "WAITING";
     snprintf(buf, sizeof(buf),
-             "STATUS:%s:UP%lus:RSSI%d:v%s:IP:%s:OTA:3232:Pot1=%s:Pot2=%s:Pot3=%s",
+             "STATUS:%s:UP%lus:RSSI%d:v%s:IP:%s:OTA:3232:Pot1=%s:Pot2=%s:Pot3=%s:AtReset=%s:Raw=%d%d%d:Boot=%s:Reconnects=%u",
              state, millis() / 1000, WiFi.RSSI(), VERSION, WiFi.localIP().toString().c_str(),
              pots[0].filled ? "filled" : "empty",
              pots[1].filled ? "filled" : "empty",
-             pots[2].filled ? "filled" : "empty");
+             pots[2].filled ? "filled" : "empty",
+             potsAtReset,
+             digitalRead(PIN_POT1), digitalRead(PIN_POT2), digitalRead(PIN_POT3),
+             resetReasonText(), mqttReconnects);
     mqttClient.publish(MQTT_TOPIC_COMMAND, buf);
     Serial.printf("[MQTT] STATUS -> %s\n", buf);
     return;
@@ -271,6 +337,10 @@ void mqttCallback(char* topic, byte* payload, unsigned int length) {
 
   // RESET → reboot
   if (strcmp(msg, "RESET") == 0 || strcmp(msg, "REBOOT") == 0 || strcmp(msg, "RESTART") == 0) {
+    if (millis() - mqttConnectedAtMs < COMMAND_GRACE_MS) {
+      mqttLogf("RESET ignored (retained replay within %lu s of connect)", COMMAND_GRACE_MS / 1000);
+      return;
+    }
     mqttClient.publish(MQTT_TOPIC_COMMAND, "OK");
     Serial.println("[MQTT] RESET -> Rebooting...");
     delay(200);
@@ -302,6 +372,9 @@ void mqttCallback(char* topic, byte* payload, unsigned int length) {
     return;
   }
 
+  // Our own replies (and WatchTower's empty retained-erase) are not commands.
+  if (msg[0] == '\0' || strcmp(msg, "PONG") == 0 || strcmp(msg, "OK") == 0 ||
+      strncmp(msg, "STATUS:", 7) == 0) return;
   Serial.printf("[MQTT] Unknown command: %s\n", msg);
 }
 
@@ -309,12 +382,58 @@ void mqttCallback(char* topic, byte* payload, unsigned int length) {
 void setup_wifi() {
   Serial.printf("[WIFI] Connecting to %s", WIFI_SSID);
   WiFi.mode(WIFI_STA);
+  WiFi.setAutoReconnect(true);
+  WiFi.setSleep(false);          // no modem sleep: steadier link next to the pump
   WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
-  while (WiFi.status() != WL_CONNECTED) {
+  // Wait up to 20 s, then carry on: loop() keeps retrying (and reboots as a
+  // last resort), and the pots/lights work meanwhile. It used to wait forever.
+  unsigned long t0 = millis();
+  while (WiFi.status() != WL_CONNECTED && millis() - t0 < 20000) {
     delay(500);
+    esp_task_wdt_reset();
     Serial.print(".");
   }
-  Serial.printf("\n[WIFI] Connected, IP=%s\n", WiFi.localIP().toString().c_str());
+  if (WiFi.status() == WL_CONNECTED) {
+    Serial.printf("\n[WIFI] Connected, IP=%s\n", WiFi.localIP().toString().c_str());
+  } else {
+    Serial.println("\n[WIFI] not connected yet - will keep trying in the background");
+  }
+}
+
+// Called every loop. Returns true when Wi-Fi is up.
+bool serviceWiFi() {
+  unsigned long now = millis();
+  if (WiFi.status() == WL_CONNECTED) {
+    if (wifiLostSinceMs != 0) {
+      Serial.printf("[WIFI] back after %lus\n", (now - wifiLostSinceMs) / 1000);
+      wifiLostSinceMs = 0;
+      wifiHardRestarted = false;
+    }
+    return true;
+  }
+  if (wifiLostSinceMs == 0) {
+    wifiLostSinceMs = now ? now : 1;
+    lastWifiAttemptMs = now;      // give the driver's own auto-reconnect 10 s first
+    Serial.println("[WIFI] link lost");
+    return false;
+  }
+  if (!wifiHardRestarted && now - wifiLostSinceMs >= WIFI_HARD_RESTART_MS) {
+    wifiHardRestarted = true;
+    lastWifiAttemptMs = now;
+    Serial.println("[WIFI] still down after 60 s - restarting the Wi-Fi driver");
+    WiFi.disconnect(true);
+    delay(200);
+    WiFi.mode(WIFI_STA);
+    WiFi.setSleep(false);
+    WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+    return false;
+  }
+  if (now - lastWifiAttemptMs >= WIFI_RETRY_MS) {
+    lastWifiAttemptMs = now;
+    Serial.println("[WIFI] retrying join");
+    WiFi.reconnect();
+  }
+  return false;
 }
 
 // ── MQTT reconnect ─────────────────────────────────────────────────────────
@@ -331,10 +450,14 @@ void mqtt_reconnect() {
   Serial.printf("[MQTT] Connecting as %s...", clientId.c_str());
   if (mqttClient.connect(clientId.c_str())) {
     Serial.println(" connected");
+    mqttConnectedAtMs = millis();
+    lastBrokerOkMs = millis();
+    mqttReconnects++;
     mqttClient.subscribe(MQTT_TOPIC_COMMAND);
     mqttClient.publish(MQTT_TOPIC_STATUS, "ONLINE");
-    mqttLogf("%s v%s online at IP %s (OTA :3232)", PROP_NAME, VERSION,
-             WiFi.localIP().toString().c_str());
+    mqttLogf("%s v%s online at IP %s (OTA :3232) | last restart: %s | connect #%u | up %lus | pots at start %s",
+             PROP_NAME, VERSION, WiFi.localIP().toString().c_str(),
+             resetReasonText(), mqttReconnects, millis() / 1000, potsAtReset);
     // Republish current pot state on reconnect
     for (int i = 0; i < 3; i++) {
       char payload[32];
@@ -342,6 +465,10 @@ void mqtt_reconnect() {
       mqttClient.publish(pots[i].topic, payload, true);
     }
     mqttClient.publish(MQTT_TOPIC_POTS_FILLED, allPotsFilledLast ? "true" : "false", true);
+    if (mqttReconnects == 1 && strchr(potsAtReset, 'F') != nullptr) {
+      mqttLogf("[WARN] at boot pots read %s (E=empty F=filled): a pot that is F is either not emptied, or its float switch / wire is open",
+               potsAtReset);
+    }
   } else {
     Serial.printf(" failed rc=%d\n", mqttClient.state());
   }
@@ -397,18 +524,23 @@ void setup() {
   pinMode(PIN_POT2, INPUT_PULLUP);
   pinMode(PIN_POT3, INPUT_PULLUP);
 
-  // Seed initial state so first reading publishes if already filled at boot
-  for (int i = 0; i < 3; i++) {
-    pots[i].lastRawFilled = !(digitalRead(pots[i].pin) == HIGH);
-    pots[i].lastChangeMs = millis();
-  }
+  // (v1.7.0: the pots are read once, honestly, at the end of setup(); the real
+  // state is published when the broker connects.)
 
-  // Lights: power-up wiring check (2 passes of red/green/blue/white), then dark
+  // Loop watchdog: a frozen loop reboots the board instead of leaving it deaf.
+  esp_task_wdt_config_t wdtCfg = { .timeout_ms = LOOP_WDT_S * 1000U, .idle_core_mask = 0, .trigger_panic = true };
+  esp_task_wdt_reconfigure(&wdtCfg);
+  esp_task_wdt_add(NULL);
+
+  // Lights: power-up wiring check (2 passes of red/green/blue/white), then dark.
+  // Skipped when the board restarted itself (no light show mid-game).
   FastLED.addLeds<WS2811, LED_DATA_PIN, LED_ORDER>(leds, LED_COUNT);
   FastLED.setBrightness(LED_BRIGHTNESS);
-  for (int step = 0; step < 8; step++) {
-    paintTestStep(step);
-    delay(LIGHTS_TEST_STEP_MS);
+  if (esp_reset_reason() == ESP_RST_POWERON || esp_reset_reason() == ESP_RST_EXT) {
+    for (int step = 0; step < 8; step++) {
+      paintTestStep(step);
+      delay(LIGHTS_TEST_STEP_MS);
+    }
   }
   fill_solid(leds, LED_COUNT, CRGB::Black);
   FastLED.show();
@@ -419,25 +551,51 @@ void setup() {
   ArduinoOTA.setHostname(PROP_NAME);
   ArduinoOTA.setPassword(WIFI_PASSWORD);
   ArduinoOTA.onStart([]() { mqttLogf("OTA update starting - back in ~30 s"); });
+  ArduinoOTA.onProgress([](unsigned int, unsigned int) { esp_task_wdt_reset(); });
   ArduinoOTA.begin();
 
   mqttClient.setServer(MQTT_SERVER, MQTT_PORT);
   mqttClient.setCallback(mqttCallback);
   mqttClient.setBufferSize(512);
+  mqttClient.setSocketTimeout(5);   // a dead broker must not hold the loop long
+
+  // First honest reading of the three switches (settle 100 ms), remembered for STATUS.
+  delay(100);
+  for (int i = 0; i < 3; i++) {
+    bool rawFilled = (digitalRead(pots[i].pin) == HIGH);
+    pots[i].filled = rawFilled;
+    pots[i].lastRawFilled = rawFilled;
+    pots[i].lastChangeMs = millis();
+  }
+  allPotsFilledLast = pots[0].filled && pots[1].filled && pots[2].filled;
+  for (int i = 0; i < 3; i++) potsAtReset[i] = pots[i].filled ? 'F' : 'E';
+  potsAtReset[3] = '\0';
+  showPotLights();
+  lastBrokerOkMs = millis();
 }
 
 void loop() {
-  if (WiFi.status() != WL_CONNECTED) {
-    WiFi.reconnect();
-    delay(500);
-    return;
-  }
-  ArduinoOTA.handle();
-  if (!mqttClient.connected()) mqtt_reconnect();
-  mqttClient.loop();
+  esp_task_wdt_reset();
 
+  // The pots and their bulbs always run, with or without the network.
   readPots();
   updateLights();
-  send_heartbeat();
+
+  bool wifiUp = serviceWiFi();
+  if (wifiUp) {
+    ArduinoOTA.handle();
+    if (!mqttClient.connected()) mqtt_reconnect();
+    mqttClient.loop();
+    if (mqttClient.connected()) lastBrokerOkMs = millis();
+    send_heartbeat();
+  }
+
+  // Last resort: no broker for 3 minutes -> reboot. Nothing is lost (the pots
+  // are read fresh at boot) and it cures any stuck network state.
+  if (millis() - lastBrokerOkMs > NO_BROKER_REBOOT_MS) {
+    Serial.println("[NET] no broker for 3 minutes - rebooting");
+    delay(100);
+    ESP.restart();
+  }
   delay(10);
 }
