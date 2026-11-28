@@ -75,3 +75,13 @@ Check: WaterFountain/log "WaterFountain v1.7.0 online ... last restart: ... pots
   WaterFountain/command -> "STATUS:WAITING:...:v1.7.0:...:AtReset=...:Raw=...". Leave the fountain on 10 minutes and
   confirm the 5-minute HEARTBEAT lines keep coming with the pump running.
 Still open (physical): give the board its own always-on 5 V (not the pump relay); look at pot 3's switch.
+
+=== 2026-11-28 14:30 NEW BOARD - v1.7.0 FLASHED by USB (Claude) ===
+- Owner swapped in a brand-new ESP32-S3 (old board e8:f6:0a:81:bb:f0 silent since 11-26 18:47, not seen on USB or Wi-Fi today).
+- New board: MAC 14:c1:9f:dc:03:f8, ESP32-S3 QFN56 rev v0.2, 8MB PSRAM, native USB = COM41.
+- Flashed prebuilt Code/WaterPots_FillSwitches/build_s3_v170 (git e453915) with arduino-cli upload --fqbn esp32:esp32:esp32s3 -p COM41. All hashes verified, exit 0.
+- Wire 14:30:49: "WaterFountain v1.7.0 online at IP 10.1.10.149 (OTA :3232) | last restart: other | connect #1 | up 7s | pots at start FFF".
+  First time v1.7.0 has run on real hardware. NEW IP = 10.1.10.149 (was .244).
+- On the bench with nothing wired all 3 pots read "filled" and PotsFilled=true was published - expected, NOT a real solve.
+- Still to do: move wiring to the new board (3 float switches, LED data GPIO12), then check pots read E when empty,
+  LIGHTS_TEST, and 10 min of heartbeats with the pump running. Always-on 5 V for the board still open.
