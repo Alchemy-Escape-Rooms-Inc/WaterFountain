@@ -85,3 +85,9 @@ Still open (physical): give the board its own always-on 5 V (not the pump relay)
 - On the bench with nothing wired all 3 pots read "filled" and PotsFilled=true was published - expected, NOT a real solve.
 - Still to do: move wiring to the new board (3 float switches, LED data GPIO12), then check pots read E when empty,
   LIGHTS_TEST, and 10 min of heartbeats with the pump running. Always-on 5 V for the board still open.
+
+## 2026-12-02 15:20 - v1.8.0 LIGHTS_ON (owner: "turn the lights on all of them")
+- New command LIGHTS_ON on MermaidsTale/WaterFountain/command: every bulb (50) steady white until LIGHTS_AUTO or a reboot. LIGHTS_TEST/LIGHTS_AUTO unchanged, pot topics unchanged.
+- Built build_s3_v180, flashed OTA to 10.1.10.149 at 15:19, board back as v1.8.0, LIGHTS_ON acked OK at 15:19:37. Not seen with eyes by me.
+- Owner asked "these were 12 V, correct?": no voltage for the WS2811 bulb string is recorded anywhere in this repo or the home log. Check the label on the string / its supply.
+- Unwired pots still read FFF at boot.

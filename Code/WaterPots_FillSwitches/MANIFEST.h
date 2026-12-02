@@ -68,7 +68,7 @@ namespace manifest {
 
 // ── Device Identity ─────────────────────────────────────────────────────────
 inline constexpr const char* DEVICE_NAME      = "WaterFountain";   // @DEVICE_NAME      (MQTT client ID + topic base)
-inline constexpr const char* FIRMWARE_VERSION = "1.7.0";           // @FIRMWARE_VERSION
+inline constexpr const char* FIRMWARE_VERSION = "1.8.0";           // @FIRMWARE_VERSION
 
 
 // ============================================================================
@@ -111,7 +111,8 @@ inline constexpr unsigned long HEARTBEAT_INTERVAL = 300000;         // @HEARTBEA
 //  @COMMAND:  RESET         | Reboots ESP32                                    | Also accepts REBOOT, RESTART
 //  @COMMAND:  PUZZLE_RESET  | Re-reads all 3 fill switches, republishes state  | No reboot
 //  @COMMAND:  LIGHTS_TEST   | Whole bulb string flashes red/green/blue/white  | 30 s, then back to pot bulbs
-//  @COMMAND:  LIGHTS_AUTO   | Stops LIGHTS_TEST early                         | Back to pot bulbs
+//  @COMMAND:  LIGHTS_AUTO   | Stops LIGHTS_TEST / LIGHTS_ON                   | Back to pot bulbs
+//  @COMMAND:  LIGHTS_ON     | Every bulb steady white                         | Until LIGHTS_AUTO or reboot
 //
 //  STATUS MESSAGES (published on /status topic):
 //  @STATUS_MSG:  ONLINE          | Sent on boot and MQTT reconnect

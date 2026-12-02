@@ -29,6 +29,8 @@
  * Bulb ON while its pot is filled, OFF while empty. Everything else dark.
  *   LIGHTS_TEST -> whole string flashes red/green/blue/white for 30 s
  *   LIGHTS_AUTO -> stop the test early, back to pot bulbs
+ *   LIGHTS_ON   -> (v1.8.0, owner 2026-12-02) every bulb steady white until
+ *                  LIGHTS_AUTO or a reboot
  * The same flash runs once at power-up (before Wi-Fi) as a wiring check.
  * No new MQTT topics - both commands ride the existing /command topic.
  * v1.7.0 (2026-11-27, after the 11-26 game where the board went silent 5 s
@@ -61,7 +63,7 @@
 // Forward decl so Arduino auto-prototypes compile
 struct Pot;
 
-#define VERSION    "1.7.0"
+#define VERSION    "1.8.0"
 #define GAME_NAME  "MermaidsTale"
 #define PROP_NAME  "WaterFountain"
 
@@ -111,6 +113,7 @@ const unsigned long LIGHTS_REFRESH_MS    = 1000;    // repaint so a glitched bul
 
 CRGB leds[LED_COUNT];
 bool lightsTesting = false;
+bool lightsAllOn = false;             // LIGHTS_ON: every bulb steady white
 unsigned long lightsTestStart = 0;
 int lightsTestStep = -1;
 unsigned long lastLightsRefresh = 0;
@@ -190,7 +193,14 @@ void paintTestStep(int step) {
   FastLED.show();
 }
 
+void showAllOn() {
+  fill_solid(leds, LED_COUNT, CRGB::White);
+  FastLED.show();
+  lastLightsRefresh = millis();
+}
+
 void startLightsTest() {
+  lightsAllOn = false;
   lightsTesting = true;
   lightsTestStart = millis();
   lightsTestStep = -1;
@@ -198,6 +208,7 @@ void startLightsTest() {
 
 void stopLightsTest() {
   lightsTesting = false;
+  lightsAllOn = false;
   showPotLights();
 }
 
@@ -218,7 +229,9 @@ void updateLights() {
     }
     return;
   }
-  if (now - lastLightsRefresh >= LIGHTS_REFRESH_MS) showPotLights();
+  if (now - lastLightsRefresh >= LIGHTS_REFRESH_MS) {
+    if (lightsAllOn) showAllOn(); else showPotLights();
+  }
 }
 
 // ── Per-pot publish ────────────────────────────────────────────────────────
@@ -361,6 +374,16 @@ void mqttCallback(char* topic, byte* payload, unsigned int length) {
     startLightsTest();
     mqttClient.publish(MQTT_TOPIC_COMMAND, "OK");
     mqttLogf("[LIGHTS] test started (30 s, all %d bulbs, GPIO%d)", LED_COUNT, LED_DATA_PIN);
+    return;
+  }
+
+  // LIGHTS_ON: every bulb steady white until LIGHTS_AUTO or a reboot
+  if (strcmp(msg, "LIGHTS_ON") == 0) {
+    lightsTesting = false;
+    lightsAllOn = true;
+    showAllOn();
+    mqttClient.publish(MQTT_TOPIC_COMMAND, "OK");
+    mqttLogf("[LIGHTS] all %d bulbs ON (white) until LIGHTS_AUTO", LED_COUNT);
     return;
   }
 
